@@ -279,6 +279,47 @@ function InitUserTaskRouter(userTaskUsecase) {
     }
   }
 
+  const saveBeforeEvidenceParam = [
+    param("id").isInt().notEmpty().withMessage("id must be an integer"),
+    body("url").isString().trim().notEmpty().withMessage("url is required"),
+    body("type").equals("before").withMessage("type must be before"),
+  ];
+
+  async function saveBeforeEvidence(req, res) {
+    try {
+      req.log?.info({ id: req.params.id }, "UserTaskRouter.saveBeforeEvidence");
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        return res
+          .status(400)
+          .json(createResponse(null, "validation error", 400, errors.array()));
+      }
+
+      const result = await userTaskUsecase.saveBeforeEvidence(
+        req.params.id,
+        { url: req.body.url, type: "before" },
+        { userId: req.auth?.userId, log: req.log }
+      );
+
+      if (!result) {
+        return res
+          .status(404)
+          .json(createResponse(null, "user task not found", 404));
+      }
+
+      return res.status(200).json(createResponse(result, "Foto before tersimpan", 200));
+    } catch (error) {
+      req.log?.error(
+        { error: error.message, stack: error.stack },
+        "UserTaskRouter.saveBeforeEvidence"
+      );
+      const status = error.message === "Task has already been completed" ? 400 : 500;
+      return res
+        .status(status)
+        .json(createResponse(null, error.message || "internal server error", status));
+    }
+  }
+
   const getUserTasksParam = [
     query("limit").isInt().optional(),
     query("offset").isInt().optional(),
@@ -476,6 +517,7 @@ function InitUserTaskRouter(userTaskUsecase) {
   router.get("/:id", getUserTaskByIdParam, getUserTaskById);
   router.get("/", getUserTasksParam, getUserTasks);
   router.put("/:id/start", startUserTaskParam, startUserTask);
+  router.put("/:id/evidences", saveBeforeEvidenceParam, saveBeforeEvidence);
   router.put(
     "/:id/complete",
     optionalUploadUserTaskEvidence,

@@ -47,9 +47,34 @@ function isNonRoutineSlotVisible(notes, now = new Date(), tz = 'Asia/Jakarta') {
   return moment.tz(now, tz).valueOf() >= dueStart.valueOf();
 }
 
+function isNonRoutineCompleted(task) {
+  const status = String(task?.status || '').toLowerCase();
+  if (status === 'completed' || status === 'done' || status === 'selesai') return true;
+  return task?.completed_at != null && task.completed_at !== '';
+}
+
+/**
+ * Halaman petugas: satu gelombang per minggu aktif (Senin–Minggu, WIB).
+ * Minggu berikutnya disembunyikan. Minggu sebelumnya yang belum selesai tetap tampil.
+ * Tanpa tanggal jatuh tempo tetap tampil.
+ */
+function isNonRoutineSlotVisibleForWorker(task, now = new Date(), tz = 'Asia/Jakarta') {
+  const dueStart = nonRoutineDueStartMoment(task?.notes, tz);
+  if (!dueStart) return true;
+
+  const today = moment.tz(now, tz);
+  const weekStart = today.clone().startOf('isoWeek');
+  const weekEnd = today.clone().endOf('isoWeek');
+
+  if (dueStart.isSameOrAfter(weekStart) && dueStart.isSameOrBefore(weekEnd)) return true;
+  if (dueStart.isAfter(weekEnd)) return false;
+  return !isNonRoutineCompleted(task);
+}
+
 module.exports = {
   parseNonRoutineNotes,
   nonRoutineDueEndMoment,
   nonRoutineDueStartMoment,
   isNonRoutineSlotVisible,
+  isNonRoutineSlotVisibleForWorker,
 };

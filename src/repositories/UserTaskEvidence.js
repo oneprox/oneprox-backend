@@ -83,6 +83,20 @@ class UserTaskEvidenceRepository {
     }
   }
 
+  async deleteByUserTaskIdAndType(userTaskId, type, ctx = {}, tx = null) {
+    try {
+      ctx.log?.info({ userTaskId, type }, 'UserTaskEvidenceRepository.deleteByUserTaskIdAndType');
+      await this.userTaskEvidenceModel.destroy({
+        where: { user_task_id: userTaskId, type },
+        transaction: tx,
+      });
+      return true;
+    } catch (error) {
+      ctx.log?.error({ userTaskId, type, error }, 'UserTaskEvidenceRepository.deleteByUserTaskIdAndType_error');
+      throw error;
+    }
+  }
+
   async deleteByUserTaskId(userTaskId, ctx = {}, tx = null) {
     try {
       ctx.log?.info({ userTaskId }, 'UserTaskEvidenceRepository.deleteByUserTaskId');

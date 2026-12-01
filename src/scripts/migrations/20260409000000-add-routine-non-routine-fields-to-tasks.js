@@ -28,8 +28,11 @@ module.exports = {
       allowNull: true,
     });
 
+    const jsonType = queryInterface.sequelize.getDialect() === 'postgres'
+      ? Sequelize.JSONB
+      : Sequelize.JSON;
     await queryInterface.addColumn('tasks', 'non_routine_items', {
-      type: Sequelize.JSONB,
+      type: jsonType,
       allowNull: true,
     });
   },

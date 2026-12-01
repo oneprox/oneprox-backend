@@ -1,7 +1,7 @@
 const { Op } = require("sequelize");
 const moment = require("moment-timezone");
 const { UserTaskStatusIntToStr, UserTaskStatusStrToInt } = require("../models/UserTask");
-const { isNonRoutineSlotVisible } = require("../utils/nonRoutineDue");
+const { isNonRoutineSlotVisibleForWorker } = require("../utils/nonRoutineDue");
 
 class UserTaskRepository {
   constructor(userTaskModel, userModel, taskModel, userTaskEvidenceModel, taskScheduleModel, taskGroupModel, taskParentModel, settingsRepository = null) {
@@ -628,15 +628,21 @@ class UserTaskRepository {
         return result;
       };
 
-      const fetchByActivityRange = async (fromKey, toKey) => {
+      const fetchByActivityRange = async (fromKey, toKey, { matchGeneratedAt = false } = {}) => {
         const { from, to } = parseRange(fromKey, toKey);
-        const whereClause = {
-          [Op.or]: [
-            { created_at: { [Op.between]: [from, to] } },
-            { start_at: { [Op.between]: [from, to] } },
-            { completed_at: { [Op.between]: [from, to] } },
-          ],
-        };
+        // Rekap bulan hanya memakai hari yang benar-benar ada task hasil generate
+        // (`created_at`). Hari tanpa generate — misalnya akses sempat dimatikan —
+        // tidak ikut pembilang maupun penyebut. Tampilan harian tetap memakai
+        // aktivitas (dibuat, dimulai, atau diselesaikan) pada tanggal itu.
+        const whereClause = matchGeneratedAt
+          ? { created_at: { [Op.between]: [from, to] } }
+          : {
+              [Op.or]: [
+                { created_at: { [Op.between]: [from, to] } },
+                { start_at: { [Op.between]: [from, to] } },
+                { completed_at: { [Op.between]: [from, to] } },
+              ],
+            };
         if (!allUsers) whereClause.user_id = userId;
         if (hasNonRoutineFilter) {
           whereClause.is_routine = !isNonRoutineOnly;
@@ -671,7 +677,9 @@ class UserTaskRepository {
 
       const [todayRows, monthRows] = await Promise.all([
         wantsDay ? fetchByActivityRange(dayKey, dayKey) : Promise.resolve([]),
-        wantsMonth ? fetchByActivityRange(monthFromKey, monthToKey) : Promise.resolve([]),
+        wantsMonth
+          ? fetchByActivityRange(monthFromKey, monthToKey, { matchGeneratedAt: true })
+          : Promise.resolve([]),
       ]);
 
       return {
@@ -791,16 +799,13 @@ class UserTaskRepository {
         return j;
       });
 
-      // Pekerjaan non-rutin muncul bertahap: hanya slot yang tanggal jatuh temponya sudah tiba.
-      // Slot yang sudah dikerjakan tetap ditampilkan agar riwayat petugas tidak hilang.
+      // Halaman petugas: hanya slot minggu aktif (Senin–Minggu WIB).
+      // Slot minggu depan disembunyikan. Slot minggu lalu yang belum selesai tetap tampil.
       const tz = process.env.TASK_DEFAULT_TIMEZONE || 'Asia/Jakarta';
       const now = new Date();
       const visible = include_not_yet_due
         ? list
-        : list.filter((t) => {
-            const alreadyWorkedOn = t.start_at != null || (t.status && t.status !== 'pending');
-            return alreadyWorkedOn || isNonRoutineSlotVisible(t.notes, now, tz);
-          });
+        : list.filter((t) => isNonRoutineSlotVisibleForWorker(t, now, tz));
 
       return { rows: visible.slice(pageOffset, pageOffset + pageLimit), total: visible.length };
     } catch (error) {
@@ -824,19 +829,25 @@ class UserTaskRepository {
         offset = 0,
       } = filters;
 
+      const tz = process.env.TASK_DEFAULT_TIMEZONE || 'Asia/Jakarta';
+      const toJakartaInstant = (value, endOfDay) => {
+        if (value == null || value === '') return null;
+        const raw = value instanceof Date ? null : String(value).trim();
+        if (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+          const m = moment.tz(raw, 'YYYY-MM-DD', tz);
+          return (endOfDay ? m.endOf('day') : m.startOf('day')).toDate();
+        }
+        const m = moment(value);
+        return m.isValid() ? m.toDate() : null;
+      };
+
       let dateFilter = {};
-      if (date_from || date_to) {
+      const fromInstant = toJakartaInstant(date_from, false);
+      const toInstant = toJakartaInstant(date_to, true);
+      if (fromInstant || toInstant) {
         dateFilter.created_at = {};
-        if (date_from) {
-          const fromDate = new Date(date_from);
-          fromDate.setHours(0, 0, 0, 0);
-          dateFilter.created_at[Op.gte] = fromDate;
-        }
-        if (date_to) {
-          const toDate = new Date(date_to);
-          toDate.setHours(23, 59, 59, 999);
-          dateFilter.created_at[Op.lte] = toDate;
-        }
+        if (fromInstant) dateFilter.created_at[Op.gte] = fromInstant;
+        if (toInstant) dateFilter.created_at[Op.lte] = toInstant;
       }
 
       const whereClause = { is_routine: false, ...dateFilter };
@@ -846,48 +857,50 @@ class UserTaskRepository {
         taskIncludeWhere.asset_id = asset_id;
       }
 
-      const Role = require('../models/Role');
       const { Asset } = require('../models/Asset');
-
-      const { rows, count } = await this.userTaskModel.findAndCountAll({
-        where: whereClause,
-        limit: Math.min(500, Math.max(1, parseInt(limit, 10) || 500)),
-        offset: Math.max(0, parseInt(offset, 10) || 0),
-        order: [
-          ['start_at', 'ASC'],
-          ['id', 'ASC'],
-        ],
-        distinct: true,
+      const pageLimit = Math.min(500, Math.max(1, parseInt(limit, 10) || 500));
+      const pageOffset = Math.max(0, parseInt(offset, 10) || 0);
+      const taskInclude = {
+        model: this.taskModel,
+        as: 'task',
+        required: true,
+        attributes: ['id', 'name', 'asset_id', 'area'],
+        ...(Object.keys(taskIncludeWhere).length > 0 ? { where: taskIncludeWhere } : {}),
         include: [
           {
-            model: this.userModel,
-            as: 'user',
-            attributes: ['id', 'name', 'email'],
+            model: Asset,
+            as: 'asset',
+            attributes: ['id', 'name', 'code'],
             required: false,
           },
-          {
-            model: this.taskModel,
-            as: 'task',
-            required: true,
-            ...(Object.keys(taskIncludeWhere).length > 0 ? { where: taskIncludeWhere } : {}),
-            attributes: ['id', 'name', 'asset_id', 'role_id', 'duration', 'area'],
-            include: [
-              {
-                model: Role,
-                as: 'role',
-                attributes: ['id', 'name'],
-                required: false,
-              },
-              {
-                model: Asset,
-                as: 'asset',
-                attributes: ['id', 'name', 'code'],
-                required: false,
-              },
-            ],
-          },
         ],
-      });
+      };
+
+      const [count, rows] = await Promise.all([
+        this.userTaskModel.count({
+          where: whereClause,
+          include: asset_id
+            ? [{ model: this.taskModel, as: 'task', required: true, attributes: [], where: taskIncludeWhere }]
+            : [],
+          distinct: true,
+          col: 'id',
+        }),
+        this.userTaskModel.findAll({
+          where: whereClause,
+          limit: pageLimit,
+          offset: pageOffset,
+          order: [['id', 'ASC']],
+          include: [
+            {
+              model: this.userModel,
+              as: 'user',
+              attributes: ['id', 'name'],
+              required: false,
+            },
+            taskInclude,
+          ],
+        }),
+      ]);
 
       const list = rows.map((r) => {
         const j = r.toJSON();

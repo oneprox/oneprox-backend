@@ -94,6 +94,7 @@ UserTask.init({
     { fields: ['is_main_task'] },
     { fields: ['parent_user_task_id'] },
     { fields: ['user_id', 'is_routine'] },
+    { fields: ['is_routine', 'created_at'] },
   ],
 });
 

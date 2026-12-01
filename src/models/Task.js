@@ -67,7 +67,7 @@ Task.init({
     allowNull: true,
   },
   non_routine_items: {
-    type: DataTypes.JSONB,
+    type: sequelize.getDialect() === 'mysql' ? DataTypes.JSON : DataTypes.JSONB,
     allowNull: true,
   },
   non_routine_group_id: {

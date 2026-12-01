@@ -413,6 +413,57 @@ class UserTaskUsecase {
   }
 
   /**
+   * Simpan foto before tanpa menyelesaikan task, supaya bukti tidak hilang
+   * sebelum foto after diambil.
+   */
+  async saveBeforeEvidence(userTaskId, data, ctx) {
+    try {
+      ctx.log?.info({ userTaskId }, "UserTaskUsecase.saveBeforeEvidence");
+      const userTask = await this.userTaskRepository.findById(userTaskId, ctx);
+      if (!userTask || userTask.user_id !== ctx.userId) {
+        return null;
+      }
+      if (userTask.completed_at != null || userTask.status === "completed") {
+        throw new Error("Task has already been completed");
+      }
+      const url = data && typeof data.url === "string" ? data.url.trim() : "";
+      if (!url) {
+        throw new Error("URL bukti wajib diisi");
+      }
+
+      await sequelize.transaction(async (tx) => {
+        await this.userTaskEvidenceRepository.deleteByUserTaskIdAndType(
+          userTaskId,
+          "before",
+          ctx,
+          tx
+        );
+        await this.userTaskEvidenceRepository.create(
+          {
+            user_task_id: userTaskId,
+            url,
+            type: "before",
+          },
+          ctx,
+          tx
+        );
+      });
+
+      const updated = await this.userTaskRepository.findById(userTaskId, ctx);
+      if (updated && updated.evidences) {
+        updated.evidences = transformEvidenceUrls(updated.evidences);
+      }
+      return updated;
+    } catch (error) {
+      ctx.log?.error(
+        { userTaskId, error: error.message, errorStack: error.stack },
+        "UserTaskUsecase.saveBeforeEvidence_error"
+      );
+      throw error;
+    }
+  }
+
+  /**
    * Buat user_tasks untuk semua task non-rutin pada bulan kalender tertentu.
    * Satu baris per slot frekuensi × user ter-assign; user yang sama bisa beberapa kali jika beberapa slot menunjuk ke mereka.
    * Idempoten per (task_id, bulan, index slot) lewat field `code`.

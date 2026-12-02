@@ -2,10 +2,25 @@ const sequelize = require("../models/sequelize");
 const { PaymentLogStatusIntToStr } = require("../models/TenantPaymentLog");
 const { updateTenantPaymentStatus } = require("../routes/internal");
 const { normalizePaymentBillingFields } = require("../utils/paymentBilling");
+const { isFullyPaidAmount } = require("../utils/paymentAmounts");
 const {
   ensureTenantAccessible,
   assertCanWriteTenantData,
 } = require("../utils/tenantAccess");
+
+const isBlank = (v) => v === undefined || v === null || String(v).trim() === '';
+
+/**
+ * BUG-101: nomor invoice boleh kosong (tidak dibuat otomatis oleh sistem), tetapi
+ * begitu diisi wajib disertai tanggal invoice.
+ */
+function assertInvoiceDateWhenNumbered(invoiceNumber, invoiceDate) {
+  if (!isBlank(invoiceNumber) && isBlank(invoiceDate)) {
+    const err = new Error('Tanggal invoice wajib diisi jika nomor invoice diisi');
+    err.statusCode = 400;
+    throw err;
+  }
+}
 
 class TenantPaymentLogUsecase {
   constructor(tenantPaymentLogRepository, tenantRepository) {
@@ -17,7 +32,8 @@ class TenantPaymentLogUsecase {
     try {
       ctx.log?.info(data, "TenantPaymentLogUsecase.createPaymentLog");
       assertCanWriteTenantData(ctx);
-      
+      assertInvoiceDateWhenNumbered(data.invoice_number, data.invoice_date);
+
       // Verify tenant exists dan boleh diakses oleh pemanggil
       const tenant = await ensureTenantAccessible(
         this.tenantRepository,
@@ -33,16 +49,19 @@ class TenantPaymentLogUsecase {
         data.paid_amount !== undefined && data.paid_amount !== null
           ? Number(data.paid_amount)
           : null;
-      const isPaidByAmount =
-        paidAmountRaw !== null && !Number.isNaN(paidAmountRaw) && paidAmountRaw > 0;
-      const shouldBePaid = isPaidByAmount;
-
       const paidAmountToSave =
         paidAmountRaw !== null && !Number.isNaN(paidAmountRaw)
           ? paidAmountRaw
           : null;
 
       const billingFields = normalizePaymentBillingFields(data);
+
+      // BUG-105: baru paid bila pembayaran menutup Total Tagihan - PPh; pembayaran
+      // sebagian tetap unpaid (ditampilkan "Paid Partial").
+      const shouldBePaid =
+        paidAmountToSave !== null &&
+        paidAmountToSave > 0 &&
+        isFullyPaidAmount({ ...billingFields, pph: data.pph }, paidAmountToSave);
 
       const paymentLog = await this.tenantPaymentLogRepository.create({
         tenant_id: data.tenant_id,
@@ -102,6 +121,16 @@ class TenantPaymentLogUsecase {
         'Payment log not found'
       );
 
+      // Hanya divalidasi bila request menyentuh nomor/tanggal invoice, supaya data lama
+      // (nomor ada, tanggal kosong) tetap bisa di-update untuk field lain (mis. pelunasan).
+      // Nilai akhir = yang dikirim di request, atau yang sudah tersimpan bila tidak dikirim.
+      if (data.invoice_number !== undefined || data.invoice_date !== undefined) {
+        assertInvoiceDateWhenNumbered(
+          data.invoice_number !== undefined ? data.invoice_number : paymentLog.invoice_number,
+          data.invoice_date !== undefined ? data.invoice_date : paymentLog.invoice_date
+        );
+      }
+
       // Convert status from string to integer if provided
       const updateData = { ...data };
       if (updateData.status && typeof updateData.status === 'string') {
@@ -113,14 +142,17 @@ class TenantPaymentLogUsecase {
       }
 
       // Auto-derive payment status dari paid_amount bila field ikut di-update:
-      // paid_amount null / 0 / <= 0  => unpaid + bersihkan field pelunasan
-      // paid_amount > 0               => paid
+      // paid_amount null / 0 / <= 0       => unpaid + bersihkan field pelunasan
+      // 0 < paid_amount < Total - PPh     => unpaid (Paid Partial, BUG-105)
+      // paid_amount >= Total - PPh        => paid (status final dihitung setelah billing dinormalisasi)
+      let paidAmountForStatus = null;
       if (updateData.paid_amount !== undefined) {
         const raw = updateData.paid_amount;
         const paidAmountNumber =
           raw === null || raw === '' ? 0 : Number(raw);
         if (!Number.isNaN(paidAmountNumber)) {
-          updateData.status = paidAmountNumber > 0 ? 1 : 0;
+          paidAmountForStatus = paidAmountNumber;
+          updateData.status = 0;
           updateData.paid_amount = paidAmountNumber > 0 ? paidAmountNumber : null;
           if (paidAmountNumber <= 0) {
             updateData.payment_date = null;
@@ -152,6 +184,16 @@ class TenantPaymentLogUsecase {
         updateData.ppn_percent = billingFields.ppn_percent;
         updateData.ppn = billingFields.ppn;
         updateData.billing_amount = billingFields.billing_amount;
+      }
+
+      if (paidAmountForStatus !== null && paidAmountForStatus > 0) {
+        const billAfterUpdate = {
+          amount: updateData.amount !== undefined ? updateData.amount : paymentLog.amount,
+          billing_amount:
+            updateData.billing_amount !== undefined ? updateData.billing_amount : paymentLog.billing_amount,
+          pph: updateData.pph !== undefined ? updateData.pph : paymentLog.pph,
+        };
+        updateData.status = isFullyPaidAmount(billAfterUpdate, paidAmountForStatus) ? 1 : 0;
       }
 
       // Update payment log

@@ -5,6 +5,20 @@ const {
 } = require('../models/ComplaintReport');
 const { TenantStatusStrToInt } = require('../models/Tenant');
 const { nonRoutineDueEndMoment, parseNonRoutineNotes } = require('../utils/nonRoutineDue');
+const {
+  hasInvoiceNumber,
+  isPaymentPaid,
+  daysUntilDue,
+  needsInvoiceNumber,
+  isInvoiceNumberReminderDue,
+} = require('../utils/invoiceReminder');
+const {
+  invoiceTotal,
+  paidAmount,
+  remainingAmount,
+  isPartiallyPaid,
+  agingDays,
+} = require('../utils/paymentAmounts');
 
 /** Invoice masuk Reminder Needed mulai H-7, berlaku sama untuk semua termin pembayaran. */
 const REMINDER_NEEDED_DAYS = 7;
@@ -12,8 +26,9 @@ const REMINDER_NEEDED_DAYS = 7;
 const FINANCIAL_PAYMENT_STATUS_ORDER = {
   overdue: 0,
   reminder_needed: 1,
-  scheduled: 2,
-  paid: 3,
+  paid_partial: 2,
+  scheduled: 3,
+  paid: 4,
 };
 
 /**
@@ -32,16 +47,13 @@ function isTenantHiddenFromFinancial(status) {
 }
 
 /**
- * Sisa tagihan satu invoice: nilai invoice dikurangi yang sudah dibayar, minimal 0.
+ * Tunggakan satu invoice: sisa tagihan (Total Tagihan - PPh - yang sudah dibayar).
  * Hanya invoice yang sudah lewat jatuh tempo yang terhitung tunggakan; invoice yang
- * belum jatuh tempo (scheduled/reminder_needed) dan yang sudah lunas menyumbang 0.
+ * belum jatuh tempo dan yang sudah lunas menyumbang 0.
  */
 function invoiceOutstanding(paymentData, status) {
   if (status !== 'overdue') return 0;
-  const invoiceValue =
-    parseFloat(paymentData.amount) || parseFloat(paymentData.billing_amount) || 0;
-  const paid = parseFloat(paymentData.paid_amount) || 0;
-  return Math.max(0, invoiceValue - paid);
+  return remainingAmount(paymentData);
 }
 
 function daysLeftFromDeadline(deadline, now = new Date()) {
@@ -1304,150 +1316,237 @@ class DashboardUsecase {
     }
   }
 
+  /**
+   * Kumpulkan semua tagihan tenant aktif beserta tenant, unit pertama, dan asetnya.
+   * Dipakai bersama oleh card Financial dan reminder nomor invoice (BUG-101).
+   * @returns {Promise<Array<{tenantData: object, tenantUnit: object|null, assetData: object, paymentData: object}>>}
+   */
+  async collectFinancialPayments(assetId, ctx) {
+    const allTenantsResponse = await this.tenantRepository.findAll({ limit: 10000 }, ctx);
+    const allTenants = allTenantsResponse?.tenants || allTenantsResponse?.data || [];
+
+    // Load all assets for fallback
+    const allAssetsResponse = await this.assetRepository.listAll({ limit: 1000 }, ctx);
+    const allAssets = allAssetsResponse?.assets || allAssetsResponse?.data || [];
+
+    const entries = [];
+
+    for (const tenant of allTenants) {
+      try {
+        const tenantData = tenant.toJSON ? tenant.toJSON() : tenant;
+
+        // Tenant nonaktif/terminate/blacklist sudah melepas unit → tidak muncul di card Financial
+        if (isTenantHiddenFromFinancial(tenantData.status)) {
+          continue;
+        }
+
+        const tenantUnits = await this.tenantUnitRepository.getByTenantID(tenantData.id);
+        const tenantUnitIds = tenantUnits.map(tu => tu.unit_id || tu.get?.('unit_id') || tu.toJSON?.()?.unit_id);
+        const tenantUnitsWithDetails = await Promise.all(
+          tenantUnitIds.map(id => this.unitRepository.findById(id))
+        );
+        tenantData.units = tenantUnitsWithDetails.filter(u => u !== null);
+
+        const tenantUnit = tenantData.units.length > 0 ? tenantData.units[0] : null;
+        const asset = tenantUnit?.asset || (tenantUnit?.asset_id ? allAssets.find(a => {
+          const assetData = a.toJSON ? a.toJSON() : a;
+          return assetData.id === tenantUnit.asset_id;
+        }) : null);
+
+        // Skip if no asset found
+        if (!asset) continue;
+
+        const assetData = asset.toJSON ? asset.toJSON() : asset;
+
+        // Filter by selected asset
+        if (assetId && assetId !== 'all' && assetData.id !== assetId) {
+          continue;
+        }
+
+        const payments = await this.tenantPaymentLogRepository.findByTenantId(tenantData.id, { limit: 1000 }, ctx);
+        const paymentArray = Array.isArray(payments) ? payments : (payments?.rows || payments?.data || []);
+
+        for (const payment of paymentArray) {
+          const paymentData = payment.toJSON ? payment.toJSON() : payment;
+          entries.push({ tenantData, tenantUnit, assetData, paymentData });
+        }
+      } catch (err) {
+        ctx.log?.warn({ tenantId: tenant.id, error: err.message }, 'Error loading payments for tenant');
+      }
+    }
+
+    return entries;
+  }
+
   async getFinancialTable(queryParams, ctx) {
     try {
       ctx.log?.info({ queryParams }, 'DashboardUsecase.getFinancialTable');
-      
+
       const { assetId } = queryParams || {};
-      
-      // Load all tenants
-      const allTenantsResponse = await this.tenantRepository.findAll({ limit: 10000 }, ctx);
-      const allTenants = allTenantsResponse?.tenants || allTenantsResponse?.data || [];
-      
-      // Load all assets for fallback
-      const allAssetsResponse = await this.assetRepository.listAll({ limit: 1000 }, ctx);
-      const allAssets = allAssetsResponse?.assets || allAssetsResponse?.data || [];
-      
+      const entries = await this.collectFinancialPayments(assetId, ctx);
+
       const financialTableData = [];
       const now = new Date();
-      
-      // Get payment logs for each tenant
-      for (const tenant of allTenants) {
-        try {
-          const tenantData = tenant.toJSON ? tenant.toJSON() : tenant;
 
-          // Tenant nonaktif/terminate/blacklist sudah melepas unit → tidak muncul di card Financial
-          if (isTenantHiddenFromFinancial(tenantData.status)) {
-            continue;
-          }
+      for (const { tenantData, tenantUnit, assetData, paymentData } of entries) {
+        // Semua invoice (sudah dibayar & belum) — jatuh tempo wajib diisi
+        const isPaid = isPaymentPaid(paymentData);
 
-          // Get tenant units
-          const tenantUnits = await this.tenantUnitRepository.getByTenantID(tenantData.id);
-          const tenantUnitIds = tenantUnits.map(tu => tu.unit_id || tu.get?.('unit_id') || tu.toJSON?.()?.unit_id);
-          const tenantUnitsWithDetails = await Promise.all(
-            tenantUnitIds.map(id => this.unitRepository.findById(id))
-          );
-          tenantData.units = tenantUnitsWithDetails.filter(u => u !== null);
-          
-          const payments = await this.tenantPaymentLogRepository.findByTenantId(tenantData.id, { limit: 1000 }, ctx);
-          const paymentArray = Array.isArray(payments) ? payments : (payments?.rows || payments?.data || []);
+        const deadline = paymentData.payment_deadline ? new Date(paymentData.payment_deadline) : null;
+        if (!deadline || Number.isNaN(deadline.getTime())) continue;
 
-          paymentArray.forEach((payment) => {
-            const paymentData = payment.toJSON ? payment.toJSON() : payment;
-            
-            // Get asset from unit
-            const tenantUnit = tenantData.units && tenantData.units.length > 0 ? tenantData.units[0] : null;
-            const asset = tenantUnit?.asset || (tenantUnit?.asset_id ? allAssets.find(a => {
-              const assetData = a.toJSON ? a.toJSON() : a;
-              return assetData.id === tenantUnit.asset_id;
-            }) : null);
-            
-            // Skip if no asset found
-            if (!asset) return;
-            
-            const assetData = asset.toJSON ? asset.toJSON() : asset;
-            
-            // Filter by selected asset
-            if (assetId && assetId !== 'all' && assetData.id !== assetId) {
-              return;
-            }
-            
-            // Semua invoice (sudah dibayar & belum) — jatuh tempo wajib diisi
-            const st = paymentData.status;
-            const isPaid = st === 1 || st === '1' || st === 'paid';
+        // BUG-101: tagihan tanpa nomor invoice belum ditagihkan ke tenant, jadi
+        // tidak boleh dihitung overdue / aging / tunggakan. Setelah lewat jatuh
+        // tempo statusnya "Reminder Needed" (nomor invoice perlu diisi).
+        const invoiced = hasInvoiceNumber(paymentData);
+        let status = isPaid ? 'paid' : calculatePaymentStatus(deadline, now);
+        if (status === 'overdue' && !invoiced) status = 'reminder_needed';
+        // BUG-105: sudah dibayar sebagian dan belum jatuh tempo → Paid Partial
+        const partiallyPaid = isPartiallyPaid(paymentData);
+        if (partiallyPaid && status !== 'overdue') status = 'paid_partial';
 
-            const deadline = paymentData.payment_deadline ? new Date(paymentData.payment_deadline) : null;
-            if (!deadline || Number.isNaN(deadline.getTime())) return;
+        const aging = status === 'overdue' ? agingDays(paymentData, now) : 0;
 
-            const status = isPaid ? 'paid' : calculatePaymentStatus(deadline, now);
+        const deskripsi = paymentData.billing_type || paymentData.billing_period || 'Tagihan Sewa';
 
-            const daysPastDue = Math.floor(
-              (now.getTime() - deadline.getTime()) / (1000 * 60 * 60 * 24)
-            );
-            const aging = !isPaid && status === 'overdue' && daysPastDue > 0 ? daysPastDue : 0;
+        // BUG-104: tanpa nomor invoice tampil "-" (jangan buat nomor dari sistem)
+        const invNum = invoiced ? String(paymentData.invoice_number).trim() : '-';
 
-            const deskripsi = paymentData.billing_type || paymentData.billing_period || 'Tagihan Sewa';
-
-            const invNum =
-              paymentData.invoice_number != null && String(paymentData.invoice_number).trim() !== ''
-                ? String(paymentData.invoice_number).trim()
-                : `INV-${paymentData.id}`;
-
-            let tanggalInvoiceStr = '-';
-            if (paymentData.invoice_date) {
-              const invD = new Date(String(paymentData.invoice_date).slice(0, 10));
-              if (!Number.isNaN(invD.getTime())) {
-                tanggalInvoiceStr = invD.toLocaleDateString('id-ID', {
-                  day: 'numeric',
-                  month: 'long',
-                  year: 'numeric',
-                });
-              }
-            } else if (paymentData.created_at) {
-              tanggalInvoiceStr = new Date(paymentData.created_at).toLocaleDateString('id-ID', {
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric',
-              });
-            }
-
-            financialTableData.push({
-              id: paymentData.id,
-              tenantId: tenantData.id,
-              nama: tenantData.name || '-',
-              aset: assetData.name || '-',
-              unit: tenantUnit?.name || '-',
-              jatuhTempo: deadline.toLocaleDateString('id-ID', {
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric'
-              }),
-              dueDateIso: deadline.toISOString(),
-              deskripsi: deskripsi,
-              nomorInvoice: invNum,
-              periodeTagihan:
-                paymentData.billing_period != null && String(paymentData.billing_period).trim() !== ''
-                  ? String(paymentData.billing_period).trim()
-                  : '-',
-              nomorSpk:
-                paymentData.spk != null && String(paymentData.spk).trim() !== ''
-                  ? String(paymentData.spk).trim()
-                  : '-',
-              catatan:
-                paymentData.notes != null && String(paymentData.notes).trim() !== ''
-                  ? String(paymentData.notes).trim()
-                  : '-',
-              nilaiInvoice: parseFloat(paymentData.amount) || parseFloat(paymentData.billing_amount) || 0,
-              // Sisa tagihan invoice ini; dijumlahkan per tenant menjadi "Nilai Tunggakan"
-              outstandingAmount: invoiceOutstanding(paymentData, status),
-              tanggalInvoice: tanggalInvoiceStr,
-              status: status,
-              aging: aging > 0 ? aging : 0,
+        let tanggalInvoiceStr = '-';
+        if (paymentData.invoice_date) {
+          const invD = new Date(String(paymentData.invoice_date).slice(0, 10));
+          if (!Number.isNaN(invD.getTime())) {
+            tanggalInvoiceStr = invD.toLocaleDateString('id-ID', {
+              day: 'numeric',
+              month: 'long',
+              year: 'numeric',
             });
+          }
+        } else if (paymentData.created_at) {
+          tanggalInvoiceStr = new Date(paymentData.created_at).toLocaleDateString('id-ID', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
           });
-        } catch (err) {
-          ctx.log?.warn({ tenantId: tenant.id, error: err.message }, 'Error loading payments for tenant');
         }
+
+        financialTableData.push({
+          id: paymentData.id,
+          tenantId: tenantData.id,
+          nama: tenantData.name || '-',
+          aset: assetData.name || '-',
+          unit: tenantUnit?.name || '-',
+          jatuhTempo: deadline.toLocaleDateString('id-ID', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric'
+          }),
+          dueDateIso: deadline.toISOString(),
+          deskripsi: deskripsi,
+          nomorInvoice: invNum,
+          periodeTagihan:
+            paymentData.billing_period != null && String(paymentData.billing_period).trim() !== ''
+              ? String(paymentData.billing_period).trim()
+              : '-',
+          nomorSpk:
+            paymentData.spk != null && String(paymentData.spk).trim() !== ''
+              ? String(paymentData.spk).trim()
+              : '-',
+          catatan:
+            paymentData.notes != null && String(paymentData.notes).trim() !== ''
+              ? String(paymentData.notes).trim()
+              : '-',
+          nilaiInvoice: invoiceTotal(paymentData),
+          // Sisa tagihan invoice yang sudah lewat jatuh tempo → "Nilai Tunggakan"
+          outstandingAmount: invoiceOutstanding(paymentData, status),
+          // BUG-102: nilai yang sudah dibayar & outstanding piutang (semua invoice
+          // ber-nomor yang belum lunas, sudah maupun belum jatuh tempo)
+          paidAmount: paidAmount(paymentData),
+          receivableAmount: invoiced ? remainingAmount(paymentData) : 0,
+          partiallyPaid,
+          tanggalInvoice: tanggalInvoiceStr,
+          status: status,
+          aging: aging > 0 ? aging : 0,
+        });
       }
-      
+
       // Urutan: overdue → reminder_needed → scheduled → paid
       financialTableData.sort(compareFinancialTableRows);
-      
+
       return financialTableData;
     } catch (error) {
       ctx.log?.error(
         { error: error.message, stack: error.stack },
         'DashboardUsecase.getFinancialTable_error'
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * BUG-101: daftar tagihan yang belum punya nomor invoice, satu baris per tagihan
+   * (bukan per tenant), mulai 1 bulan sebelum jatuh tempo sampai nomor invoice diisi.
+   * queryParams.all = 'true' menampilkan semua tanpa batas 1 bulan.
+   */
+  async getInvoiceNumberReminders(queryParams, ctx) {
+    try {
+      ctx.log?.info({ queryParams }, 'DashboardUsecase.getInvoiceNumberReminders');
+
+      const { assetId, all } = queryParams || {};
+      const showAll = String(all).toLowerCase() === 'true';
+      const entries = await this.collectFinancialPayments(assetId, ctx);
+      const now = new Date();
+
+      const rows = entries
+        .filter(({ paymentData }) =>
+          showAll
+            ? needsInvoiceNumber(paymentData)
+            : isInvoiceNumberReminderDue(paymentData, now)
+        )
+        .map(({ tenantData, tenantUnit, assetData, paymentData }) => {
+          const deadline = paymentData.payment_deadline
+            ? new Date(paymentData.payment_deadline)
+            : null;
+          const hasDeadline = deadline !== null && !Number.isNaN(deadline.getTime());
+          return {
+            id: paymentData.id,
+            tenantId: tenantData.id,
+            nama: tenantData.name || '-',
+            aset: assetData.name || '-',
+            unit: tenantUnit?.name || '-',
+            deskripsi: paymentData.billing_type || paymentData.billing_period || 'Tagihan Sewa',
+            periodeTagihan:
+              paymentData.billing_period != null && String(paymentData.billing_period).trim() !== ''
+                ? String(paymentData.billing_period).trim()
+                : '-',
+            nilaiInvoice: invoiceTotal(paymentData),
+            jatuhTempo: hasDeadline
+              ? deadline.toLocaleDateString('id-ID', {
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric',
+                })
+              : '-',
+            dueDateIso: hasDeadline ? deadline.toISOString() : null,
+            daysUntilDue: hasDeadline ? daysUntilDue(deadline, now) : null,
+            // Sudah dibayar tapi nomor invoice belum diisi → tetap perlu dilengkapi
+            isPaid: isPaymentPaid(paymentData),
+          };
+        });
+
+      // Belum dibayar dulu (pekerjaan paling mendesak), lalu yang sudah dibayar.
+      // Di dalam tiap kelompok: jatuh tempo terdekat di atas, tanpa jatuh tempo paling bawah.
+      rows.sort((a, b) => {
+        if (a.isPaid !== b.isPaid) return a.isPaid ? 1 : -1;
+        const ta = a.dueDateIso ? new Date(a.dueDateIso).getTime() : Infinity;
+        const tb = b.dueDateIso ? new Date(b.dueDateIso).getTime() : Infinity;
+        return ta - tb;
+      });
+      return rows;
+    } catch (error) {
+      ctx.log?.error(
+        { error: error.message, stack: error.stack },
+        'DashboardUsecase.getInvoiceNumberReminders_error'
       );
       throw error;
     }

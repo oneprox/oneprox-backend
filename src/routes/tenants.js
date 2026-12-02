@@ -494,7 +494,9 @@ function InitTenantRouter(TenantUseCase, TenantPaymentLogUsecase, TenantLegalUse
       res.status(201).json(createResponse(paymentLog, "Payment log created successfully", 201));
     } catch (err) {
       req.log?.error({ tenant_id: req.params.id }, `TenantRouter.createPaymentLog_error: ${err.message}`);
-      if (err.message === 'Tenant not found') {
+      if (err.statusCode === 400) {
+        res.status(400).json(createResponse(null, err.message, 400));
+      } else if (err.message === 'Tenant not found') {
         res.status(404).json(createResponse(null, "Tenant not found", 404));
       } else {
         res.status(500).json(createResponse(null, "internal server error", 500));
@@ -623,7 +625,9 @@ function InitTenantRouter(TenantUseCase, TenantPaymentLogUsecase, TenantLegalUse
         payment_id: req.params.paymentId 
       }, `TenantRouter.updatePaymentLog_error: ${err.message}`);
       
-      if (err.message === 'Payment log not found') {
+      if (err.statusCode === 400) {
+        res.status(400).json(createResponse(null, err.message, 400));
+      } else if (err.message === 'Payment log not found') {
         res.status(404).json(createResponse(null, "Payment log not found", 404));
       } else {
         res.status(500).json(createResponse(null, "internal server error", 500));

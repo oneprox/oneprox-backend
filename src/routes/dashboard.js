@@ -140,6 +140,32 @@ function InitDashboardRouter(dashboardUsecase) {
     }
   });
 
+  // BUG-101: daftar tagihan yang belum punya nomor invoice (H-1 bulan jatuh tempo).
+  // Khusus admin & super_admin (tim finance).
+  router.get('/invoice-number-reminders', async (req, res) => {
+    const roleName = String(req.auth?.roleName || '').toLowerCase();
+    if (roleName !== 'admin' && roleName !== 'super_admin') {
+      return res.status(403).json(createResponse(null, 'Forbidden', 403));
+    }
+    try {
+      req.log?.info({ query: req.query }, 'DashboardRouter.getInvoiceNumberReminders');
+      const reminders = await dashboardUsecase.getInvoiceNumberReminders(req.query, {
+        userId: req.auth?.userId,
+        log: req.log,
+      });
+
+      return res.status(200).json(
+        createResponse(reminders, 'Invoice number reminders retrieved successfully', 200)
+      );
+    } catch (error) {
+      req.log?.error(
+        { error: error.message, stack: error.stack },
+        'DashboardRouter.getInvoiceNumberReminders_error'
+      );
+      return res.status(500).json(createResponse(null, 'Internal server error', 500));
+    }
+  });
+
   router.get('/worker-user-tasks', async (req, res) => {
     try {
       req.log?.info({ query: req.query }, 'DashboardRouter.getWorkerUserTasks');

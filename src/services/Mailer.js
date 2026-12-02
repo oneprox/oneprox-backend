@@ -45,6 +45,22 @@ function escapeHtmlText(value) {
     .replace(/>/g, '&gt;');
 }
 
+/**
+ * BUG-112: email tagihan ke tenant di-CC ke tim internal. Default pproperti@gmail.com;
+ * atur lewat INVOICE_EMAIL_CC (pisahkan dengan koma), isi kosong untuk mematikan.
+ */
+const DEFAULT_INVOICE_EMAIL_CC = 'pproperti@gmail.com';
+
+function invoiceEmailCc() {
+  const raw = process.env.INVOICE_EMAIL_CC;
+  const value = raw === undefined ? DEFAULT_INVOICE_EMAIL_CC : raw;
+  const list = String(value)
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
 function createTransportFromEnv() {
   const host = process.env.SMTP_HOST;
   const port = process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : 587;
@@ -463,6 +479,11 @@ async function sendTenantPaymentDueSoonEmail({
     text,
     html
   };
+
+  const cc = invoiceEmailCc();
+  if (cc) {
+    mailOptions.cc = cc;
+  }
 
   if (logoAttachment) {
     mailOptions.attachments = [logoAttachment];

@@ -17,6 +17,7 @@ const {
   paidAmount,
   remainingAmount,
   isPartiallyPaid,
+  isFullyPaid,
   agingDays,
 } = require('../utils/paymentAmounts');
 
@@ -1389,8 +1390,9 @@ class DashboardUsecase {
       const now = new Date();
 
       for (const { tenantData, tenantUnit, assetData, paymentData } of entries) {
-        // Semua invoice (sudah dibayar & belum) — jatuh tempo wajib diisi
-        const isPaid = isPaymentPaid(paymentData);
+        // Lunas ditentukan dari jumlah bayar, bukan hanya flag status di DB:
+        // data lama bisa ditandai paid padahal bayarnya kurang (=> Paid Partial).
+        const isPaid = isFullyPaid(paymentData);
 
         const deadline = paymentData.payment_deadline ? new Date(paymentData.payment_deadline) : null;
         if (!deadline || Number.isNaN(deadline.getTime())) continue;
@@ -1405,7 +1407,8 @@ class DashboardUsecase {
         const partiallyPaid = isPartiallyPaid(paymentData);
         if (partiallyPaid && status !== 'overdue') status = 'paid_partial';
 
-        const aging = status === 'overdue' ? agingDays(paymentData, now) : 0;
+        // Aging ikut tampil untuk tagihan lunas yang telat bayar (jatuh tempo → tanggal bayar)
+        const aging = agingDays(paymentData, now);
 
         const deskripsi = paymentData.billing_type || paymentData.billing_period || 'Tagihan Sewa';
 
@@ -1464,6 +1467,9 @@ class DashboardUsecase {
           paidAmount: paidAmount(paymentData),
           receivableAmount: invoiced ? remainingAmount(paymentData) : 0,
           partiallyPaid,
+          // Tagihan yang sudah tuntas; dipakai agar "Sudah dibayar" per tenant
+          // hanya menghitung pembayaran atas tagihan yang masih berjalan.
+          fullyPaid: isPaid,
           tanggalInvoice: tanggalInvoiceStr,
           status: status,
           aging: aging > 0 ? aging : 0,

@@ -49,11 +49,13 @@ function isTenantHiddenFromFinancial(status) {
 
 /**
  * Tunggakan satu invoice: sisa tagihan (Total Tagihan - PPh - yang sudah dibayar).
- * Hanya invoice yang sudah lewat jatuh tempo yang terhitung tunggakan; invoice yang
- * belum jatuh tempo dan yang sudah lunas menyumbang 0.
+ * Hanya invoice ber-nomor yang sudah lewat jatuh tempo yang terhitung tunggakan;
+ * invoice yang belum jatuh tempo dan yang sudah lunas menyumbang 0. Dihitung dari
+ * jatuh tempo, bukan dari label status, supaya tagihan yang sudah dibayar sebagian
+ * (status "Paid Partial") tetap masuk tunggakan saat sudah telat.
  */
-function invoiceOutstanding(paymentData, status) {
-  if (status !== 'overdue') return 0;
+function invoiceOutstanding(paymentData, { invoiced, pastDue }) {
+  if (!invoiced || !pastDue) return 0;
   return remainingAmount(paymentData);
 }
 
@@ -1401,11 +1403,22 @@ class DashboardUsecase {
         // tidak boleh dihitung overdue / aging / tunggakan. Setelah lewat jatuh
         // tempo statusnya "Reminder Needed" (nomor invoice perlu diisi).
         const invoiced = hasInvoiceNumber(paymentData);
-        let status = isPaid ? 'paid' : calculatePaymentStatus(deadline, now);
-        if (status === 'overdue' && !invoiced) status = 'reminder_needed';
-        // BUG-105: sudah dibayar sebagian dan belum jatuh tempo → Paid Partial
         const partiallyPaid = isPartiallyPaid(paymentData);
-        if (partiallyPaid && status !== 'overdue') status = 'paid_partial';
+        const pastDue = calculatePaymentStatus(deadline, now) === 'overdue';
+
+        // Status pembayaran menang atas status jatuh tempo: tagihan yang sudah
+        // dibayar sebagian tampil "Paid Partial" walau sudah lewat jatuh tempo
+        // (aturan klien: bayar tidak sesuai invoice = partial paid). Keterlambatan
+        // tetap terbaca dari kolom Aging dan Nilai Tunggakan.
+        let status;
+        if (isPaid) {
+          status = 'paid';
+        } else if (partiallyPaid) {
+          status = 'paid_partial';
+        } else {
+          status = calculatePaymentStatus(deadline, now);
+          if (status === 'overdue' && !invoiced) status = 'reminder_needed';
+        }
 
         // Aging ikut tampil untuk tagihan lunas yang telat bayar (jatuh tempo → tanggal bayar)
         const aging = agingDays(paymentData, now);
@@ -1461,7 +1474,7 @@ class DashboardUsecase {
               : '-',
           nilaiInvoice: invoiceTotal(paymentData),
           // Sisa tagihan invoice yang sudah lewat jatuh tempo → "Nilai Tunggakan"
-          outstandingAmount: invoiceOutstanding(paymentData, status),
+          outstandingAmount: invoiceOutstanding(paymentData, { invoiced, pastDue }),
           // BUG-102: nilai yang sudah dibayar & outstanding piutang (semua invoice
           // ber-nomor yang belum lunas, sudah maupun belum jatuh tempo)
           paidAmount: paidAmount(paymentData),

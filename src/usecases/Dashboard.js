@@ -14,6 +14,7 @@ const {
 } = require('../utils/invoiceReminder');
 const {
   invoiceTotal,
+  amountDue,
   paidAmount,
   remainingAmount,
   isPartiallyPaid,
@@ -48,15 +49,18 @@ function isTenantHiddenFromFinancial(status) {
 }
 
 /**
- * Tunggakan satu invoice: sisa tagihan (Total Tagihan - PPh - yang sudah dibayar).
- * Hanya invoice ber-nomor yang sudah lewat jatuh tempo yang terhitung tunggakan;
- * invoice yang belum jatuh tempo dan yang sudah lunas menyumbang 0. Dihitung dari
- * jatuh tempo, bukan dari label status, supaya tagihan yang sudah dibayar sebagian
- * (status "Paid Partial") tetap masuk tunggakan saat sudah telat.
+ * Tunggakan satu invoice: nilai yang harus dibayar (Total Tagihan - PPh) dari
+ * invoice ber-nomor yang sudah lewat jatuh tempo dan belum lunas — BRUTO, belum
+ * dipotong pembayaran, supaya baris tenant terbaca sebagai persamaan:
+ * Nilai tunggakan - Sudah dibayar = sisa yang belum masuk.
+ * Invoice yang belum jatuh tempo dan yang sudah lunas menyumbang 0. Dihitung dari
+ * tanggal jatuh tempo, bukan dari label status, supaya tagihan yang sudah dibayar
+ * sebagian (status "Paid Partial") tetap masuk tunggakan saat sudah telat.
  */
 function invoiceOutstanding(paymentData, { invoiced, pastDue }) {
   if (!invoiced || !pastDue) return 0;
-  return remainingAmount(paymentData);
+  if (isFullyPaid(paymentData)) return 0;
+  return amountDue(paymentData);
 }
 
 function daysLeftFromDeadline(deadline, now = new Date()) {
